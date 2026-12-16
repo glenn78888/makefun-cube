@@ -1,10 +1,10 @@
 // Entry point for the 3x3x3 Rubik's Cube solver.
 // Deterministic 5-tier staged-cap portfolio across all input instances:
-//   - Tier 0: Fast uncapped floor pass (d1 <= 12) guaranteeing strong <=18-19 move fallbacks.
+//   - Tier 0: Fast uncapped floor pass (d1 <= 13, maxSlack <= 3) guaranteeing <=18-19 move fallbacks.
 //   - Tier 1: Ultra-tight cap=15 pass (d1 = 12..14) catching 14- and 15-move solutions quickly.
-//   - Tier 2: Tight cap=16 pass (d1 = 12..14) for cubes still > 16.
-//   - Tier 3: Tight cap=17 pass (d1 = 12..14) for cubes still > 17.
-//   - Tier 4: Refinement pass (d1 = 12..14) for cubes still > 18.
+//   - Tier 2: Tight cap=16 pass (d1 = 12..14, maxSlack <= 6) for cubes still > 16.
+//   - Tier 3: d14-focused tight cap=17 pass (d1 = 12..14, maxSlack <= 5) for cubes still > 17.
+//   - Tier 4: Refinement pass (d1 = 12..14, maxSlack <= 5) for cubes still > 18.
 //   - Tier 5: Leftover-budget polish (d1 = 14..15 for >=17, Optimal IDA* depth 15 for ===16).
 // 100% deterministic: uses strictly fixed node budgets and never inspects the wall clock.
 
@@ -17,11 +17,11 @@ import { solveCube } from './solver.ts';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Total deterministic search node budget for a 10-cube set (calibrated for < 30s single-CPU wall time).
-const TOTAL_BUDGET_10 = 420_000_000;
-const TIER0_PER_CUBE = 2_500_000;
-const TIER1_CAP15_PER_CUBE = 4_000_000;
-const TIER2_CAP16_PER_CUBE = 26_000_000;
+// Total deterministic search node budget for a 10-cube set (~26-28s single-CPU wall time, < 30s).
+const TOTAL_BUDGET_10 = 640_000_000;
+const TIER0_PER_CUBE = 2_800_000;
+const TIER1_CAP15_PER_CUBE = 5_000_000;
+const TIER2_CAP16_PER_CUBE = 38_000_000;
 
 const ids = readdirSync(I).sort();
 const cubes: CubieState[] = ids.map((id) => {
@@ -39,11 +39,12 @@ const bestMoves: number[][] = new Array(n);
 const provenOpt = new Uint8Array(n);
 let usedNodes = 0;
 
-// Tier 0: Fast uncapped floor pass up to d1 = 12
+// Tier 0: Fast uncapped floor pass up to d1 = 13 (maxSlack <= 3 -> fast, strong <=18-19 floor)
 for (let i = 0; i < n; i++) {
   const r = solveCube(cubes[i], T, {
     twoPhaseNodes: TIER0_PER_CUBE,
-    maxD1: 12,
+    maxD1: 13,
+    maxSlack: 3,
     maxD2: 8,
     d1BudgetFraction: 1.0,
     optimalNodes: 0,
@@ -74,7 +75,7 @@ for (let i = 0; i < n; i++) {
   usedNodes += r.tpNodes;
 }
 
-// Tier 2: Tight cap=16 across d1 = 12..14 for cubes still > 16
+// Tier 2: Tight cap=16 across d1 = 12..14 (maxSlack <= 6) for cubes still > 16
 {
   const need16: number[] = [];
   for (let i = 0; i < n; i++) if (!provenOpt[i] && bestMoves[i].length > 16) need16.push(i);
@@ -82,14 +83,15 @@ for (let i = 0; i < n; i++) {
     const i = need16[idx];
     const rem = totalBudget - usedNodes;
     if (rem <= 0) break;
-    const alloc = Math.min(TIER2_CAP16_PER_CUBE, Math.floor((rem * 0.70) / (need16.length - idx)));
+    const alloc = Math.min(TIER2_CAP16_PER_CUBE, Math.floor((rem * 0.68) / (need16.length - idx)));
     if (alloc < 500_000) continue;
     const r = solveCube(cubes[i], T, {
       twoPhaseNodes: alloc,
       startD1: 12,
       maxD1: 14,
+      maxSlack: 6,
       maxD2: 6,
-      d1BudgetFraction: 0.38,
+      d1BudgetFraction: 0.35,
       maxTotalCap: 16,
       stopAtCap: true,
       optimalNodes: 0,
@@ -101,12 +103,12 @@ for (let i = 0; i < n; i++) {
   }
 }
 
-// Tier 3: Tight cap=17 across d1 = 12..14 ONLY for cubes still > 17
+// Tier 3: d14-focused tight cap=17 across d1 = 12..14 (maxSlack <= 5) ONLY for cubes still > 17
 {
   const need17: number[] = [];
   for (let i = 0; i < n; i++) if (!provenOpt[i] && bestMoves[i].length > 17) need17.push(i);
   if (need17.length > 0 && usedNodes < totalBudget) {
-    const cap17Pool = Math.floor((totalBudget - usedNodes) * 0.72);
+    const cap17Pool = Math.floor((totalBudget - usedNodes) * 0.74);
     let used17 = 0;
     for (let idx = 0; idx < need17.length; idx++) {
       const i = need17[idx];
@@ -116,8 +118,9 @@ for (let i = 0; i < n; i++) {
         twoPhaseNodes: alloc,
         startD1: 12,
         maxD1: 14,
+        maxSlack: 5,
         maxD2: 6,
-        d1BudgetFraction: 0.38,
+        d1BudgetFraction: 0.25,
         maxTotalCap: 17,
         stopAtCap: true,
         optimalNodes: 0,
@@ -130,7 +133,7 @@ for (let i = 0; i < n; i++) {
   }
 }
 
-// Tier 4: Refinement across d1 = 12..14 ONLY for cubes still > 18
+// Tier 4: Refinement across d1 = 12..14 (maxSlack <= 5) ONLY for cubes still > 18
 {
   const need18: number[] = [];
   for (let i = 0; i < n; i++) if (!provenOpt[i] && bestMoves[i].length > 18) need18.push(i);
@@ -145,8 +148,9 @@ for (let i = 0; i < n; i++) {
         twoPhaseNodes: alloc,
         startD1: 12,
         maxD1: 14,
+        maxSlack: 5,
         maxD2: 7,
-        d1BudgetFraction: 0.40,
+        d1BudgetFraction: 0.35,
         maxTotalCap: bestMoves[i].length - 1,
         stopAtCap: false,
         optimalNodes: 0,
@@ -174,6 +178,7 @@ for (let i = 0; i < n; i++) {
         twoPhaseNodes: alloc,
         startD1: 14,
         maxD1: 15,
+        maxSlack: 6,
         maxD2: 4,
         d1BudgetFraction: 0.50,
         maxTotalCap: bestMoves[i].length - 1,

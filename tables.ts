@@ -78,12 +78,9 @@ export interface SolverTables {
   eCombConj: Uint8Array;       // [70 * 16]
   // Exact pruning tables
   phase1Prun2: Uint32Array;    // [ceil(64430 * 2187 / 16)] 2-bit mod-3 packed (33.6 MiB!)
+  fsMinDist: Uint8Array;       // [64430] exact min Phase 1 distance per flipSlice class (63 KiB L2!)
   cornerPrun: Uint8Array;      // [2768 * 2187] byte-packed (exact 0..11)
-  // Ultra-tiny L1-cache pre-pruning tables (eliminates 95%+ of DRAM misses at bottom 4-5 levels!)
-  sliceMin: Uint8Array;        // [495]
-  flipMin: Uint8Array;         // [2048]
-  twistMin: Uint8Array;        // [2187]
-  cpMin: Uint8Array;           // [40320]
+  cpMin: Uint8Array;           // [40320] exact min HTM distance for corner perm (40 KiB L1/L2)
   cpMPrun: Uint8Array;         // [40320 * 24]
   udMPrun: Uint8Array;         // [40320 * 24]
   cCombUdPrun: Uint8Array;     // [2768 * 70]
@@ -544,8 +541,13 @@ export function buildTables(): SolverTables {
     }
   }
 
-  // 9. Build EXACT 140.9M Phase 1 Pruning Table and pack to 2-bit mod-3 (33.6 MiB for L3 cache!)
-  const phase1Prun2 = packPhase1Mod3(buildPhase1Prun(flipSliceSymMove, flipSliceSelfSym, twistMove, twistConj));
+  // 9. Build EXACT 140.9M Phase 1 Pruning Table, extract 63 KiB fsMinDist, and pack to 2-bit mod-3 (33.6 MiB!)
+  const { prun2: phase1Prun2, fsMinDist } = buildAndPackPhase1(
+    flipSliceSymMove,
+    flipSliceSelfSym,
+    twistMove,
+    twistConj,
+  );
 
   // 10. Build EXACT 8-Corner PDB (2768 * 2187 = 6,053,616 entries, 5.77 MiB)
   const cpSymMove = new Uint16Array(N_PERM8_SYM * 18);
@@ -558,10 +560,7 @@ export function buildTables(): SolverTables {
   }
   const cornerPrun = buildCornerPrun(cpSymMove, cpSelfSym, twistMove, twistConj);
 
-  // 11. Build tiny L1-cache 1D pre-pruning tables (< 3 ms total)
-  const sliceMin = build1DMinDist(N_SLICE, sliceMove);
-  const flipMin = build1DMinDist(N_FLIP, flipMove);
-  const twistMin = build1DMinDist(N_TWIST, twistMove);
+  // 11. Build 40 KiB L1/L2 pre-pruning table for corner permutation (< 2 ms)
   const cpMin = build1DMinDist(N_PERM8, cpMove);
 
   // 12. Build Phase 2 Pruning Tables
@@ -594,10 +593,8 @@ export function buildTables(): SolverTables {
     cCombConj,
     eCombConj,
     phase1Prun2,
+    fsMinDist,
     cornerPrun,
-    sliceMin,
-    flipMin,
-    twistMin,
     cpMin,
     cpMPrun,
     udMPrun,
@@ -991,6 +988,35 @@ for (let h = 0; h < 16; h++) {
   NEXT_H3[(h << 2) | m] = h;
   NEXT_H3[(h << 2) | ((m + 1) % 3)] = h + 1;
   NEXT_H3[(h << 2) | ((m + 2) % 3)] = h > 0 ? h - 1 : 0;
+}
+
+function buildAndPackPhase1(
+  fsSymMove: Int32Array,
+  fsSelfSym: Uint16Array,
+  twistMove: Uint16Array,
+  twistConj: Uint16Array,
+): { prun2: Uint32Array; fsMinDist: Uint8Array } {
+  const raw = buildPhase1Prun(fsSymMove, fsSelfSym, twistMove, twistConj);
+  // Exact min distance per flipSlice class via 3 ms BFS on flipSliceSymMove
+  const fsMinDist = new Uint8Array(N_FLIPSLICE_SYM).fill(255);
+  const q = new Int32Array(N_FLIPSLICE_SYM);
+  let head = 0, tail = 0;
+  fsMinDist[0] = 0;
+  q[tail++] = 0;
+  while (head < tail) {
+    const u = q[head++];
+    const nd = fsMinDist[u] + 1;
+    const b = u * 18;
+    for (let m = 0; m < 18; m++) {
+      const v = fsSymMove[b + m] >>> 4;
+      if (fsMinDist[v] === 255) {
+        fsMinDist[v] = nd;
+        q[tail++] = v;
+      }
+    }
+  }
+  const prun2 = packPhase1Mod3(raw);
+  return { prun2, fsMinDist };
 }
 
 function packPhase1Mod3(raw: Uint8Array): Uint32Array {

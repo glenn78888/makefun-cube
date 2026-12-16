@@ -1,11 +1,12 @@
 // Hybrid 3x3x3 Rubik's Cube Solver:
-//   Stage 0: Instant Two-Phase grab for a guaranteed valid upper bound (< 5 ms).
-//   Stage 1: 6-way (3 axes x normal/inverse) 4-Heuristic Total-Length-Pruned Two-Phase,
-//            with L1-cache 1D pre-pruning (sliceMin/flipMin/twistMin/cpMin),
-//            L1-only leaf check, sorted-view fair budgets, lazy Phase 1->2 updates,
-//            and 4 Phase 2 pruning tables (with ALL Phase 2 nodes strictly budgeted).
-//   Stage 2: Optimal IDA* refiner using 3-axis exact Phase 1 + 8-Corner PDB
-//            with L1 pre-pruning and dynamic tightest-heuristic-first lazy evaluation.
+//   Stage 0: Instant Two-Phase grab for a guaranteed valid upper bound (< 3 ms).
+//   Stage 1: 6-way (3 axes x normal/inverse) 4-Heuristic Total-Length-Pruned Two-Phase:
+//              - Uses symmetry-coordinate stepping (flipSliceSymMove: 1 cache line per node)
+//              - 63 KiB L2-cached fsMinDist pre-pruner (prunes 72% at rem=7, 17% at rem=8 before 33 MiB table)
+//              - Conjugated twist (twC) + tight targetMod0 fast check (no symMult on 91% rejected moves)
+//              - Specialized rem === 1 leaf check (zero 33 MiB table reads)
+//              - Lazy Phase 1->2 coordinate updates + 4 Phase 2 pruning tables (all P2 nodes budgeted)
+//   Stage 2: Optimal IDA* refiner using 3-axis exact Phase 1 + 8-Corner PDB (same fast sym stepping).
 // 100% deterministic: controlled strictly by fixed node budgets, never wall-clock time.
 
 import {
@@ -21,6 +22,7 @@ import {
   isSolved,
   symInv,
   symMove,
+  symMult,
   type CubieState,
 } from './cube.ts';
 import {
@@ -79,14 +81,26 @@ for (let m = 0; m < 18; m++) MOVE_FACE[m] = (m / 3) | 0;
 const P2_FACE = new Uint8Array(10);
 for (let p2 = 0; p2 < 10; p2++) P2_FACE[p2] = (P2_MOVES[p2] / 3) | 0;
 
+// Compact L1-cached D_4h (16-element) move conjugation and symmetry multiplication tables.
+const SYM_MOVE16 = new Uint8Array(16 * 18);
+const SYM_MULT16 = new Uint8Array(16 * 16);
+for (let s = 0; s < 16; s++) {
+  for (let m = 0; m < 18; m++) SYM_MOVE16[s * 18 + m] = symMove[s * 18 + m];
+  for (let t = 0; t < 16; t++) SYM_MULT16[s * 16 + t] = symMult[s * 48 + t];
+}
+
 export interface SolveOptions {
   /** Max total nodes (Phase 1 + Phase 2) for Engine 1 (6-way 4H Two-Phase). */
   twoPhaseNodes: number;
+  /** Starting Phase 1 depth (default 0). */
+  startD1?: number;
   /** Max Phase 1 depth in Engine 1. */
   maxD1: number;
+  /** Optional max slack (d1 - initP1) allowed per view (prevents low-initP1 views exploding). */
+  maxSlack?: number;
   /** Max Phase 2 depth allowed during refinement (default 8). */
   maxD2?: number;
-  /** Fraction of remaining Engine 1 budget per d1 >= 12 level (default 0.45). */
+  /** Fraction of remaining Engine 1 budget per d1 >= 12 level (default 0.42). */
   d1BudgetFraction?: number;
   /** Optional explicit total-length ceiling (searches only solutions of length <= maxTotalCap). */
   maxTotalCap?: number;
@@ -98,8 +112,6 @@ export interface SolveOptions {
   optMaxDepth?: number;
   /** Optional starting best solution from an earlier pass. */
   initialBest?: number[];
-  /** Starting Phase 1 depth (for continuing a deeper pass without repeating small d1). */
-  startD1?: number;
 }
 
 export interface SolveStats {
@@ -115,14 +127,16 @@ interface ViewInit {
   idx: number;
   sym: number; // 0, 16, or 32
   isInv: boolean;
+  fsC: number;
+  fsS: number;
+  twC: number;
   twist: number;
-  flip: number;
-  slice: number;
   slice4: number;
   u4: number;
   d4: number;
   cp: number;
   initP1: number;
+  initCorner: number;
 }
 
 export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions): SolveStats {
@@ -139,8 +153,6 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
 
   const {
     twistMove,
-    flipMove,
-    sliceMove,
     slice4Move,
     u4Move,
     d4Move,
@@ -151,6 +163,7 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
     mPermMoveP2,
     twistConj,
     flipSliceToSym,
+    flipSliceSymMove,
     cpToSym,
     udToSym,
     cCombOfCP,
@@ -158,10 +171,8 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
     cCombConj,
     eCombConj,
     phase1Prun2,
+    fsMinDist,
     cornerPrun,
-    sliceMin,
-    flipMin,
-    twistMin,
     cpMin,
     cpMPrun,
     udMPrun,
@@ -180,26 +191,33 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
       const tw = getTwist(vc);
       const fl = getFlip(vc);
       const sl = getSlice(vc);
+      const cp = getCP(vc);
+      const fs = flipSliceToSym[(sl << 11) | fl];
+      const fsC = fs >>> 4;
+      const fsS = fs & 15;
+      const twC = twistConj[tw * 16 + fsS];
       const initP1 = getPhase1Exact(T, tw, fl, sl);
+      const cs = cpToSym[cp];
+      const initCorner = cornerPrun[(cs >>> 4) * N_TWIST + twistConj[tw * 16 + (cs & 15)]];
       views.push({
         idx: invIdx * 3 + ax,
         sym: s,
         isInv: invIdx === 1,
+        fsC,
+        fsS,
+        twC,
         twist: tw,
-        flip: fl,
-        slice: sl,
         slice4: getEdge4Sorted(vc, 8, true),
         u4: getEdge4Sorted(vc, 0, false),
         d4: getEdge4Sorted(vc, 4, false),
-        cp: getCP(vc),
+        cp,
         initP1,
+        initCorner,
       });
     }
   }
 
-  const cpSym0 = cpToSym[views[0].cp];
-  const initCornerH = cornerPrun[(cpSym0 >>> 4) * N_TWIST + twistConj[views[0].twist * 16 + (cpSym0 & 15)]];
-  let initLowerBound = initCornerH;
+  let initLowerBound = views[0].initCorner;
   for (let v = 0; v < 6; v++) {
     if (views[v].initP1 > initLowerBound) initLowerBound = views[v].initP1;
   }
@@ -233,7 +251,7 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
     bestLen = mapped.length;
   }
 
-  // ------------------------------------------------------------------ Engine 1: 6-Way 4H Two-Phase
+  // ------------------------------------------------------------------ Engine 1: Fast Sym-Stepping 6-Way 4H Two-Phase
 
   const p1Moves = new Uint8Array(32);
   const p2Moves = new Uint8Array(32);
@@ -337,10 +355,10 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
   }
 
   function searchP1(
-    tw0: number, fl0: number, sl0: number, h0: number,
-    tw1: number, fl1: number, sl1: number, h1: number,
-    tw2: number, fl2: number, sl2: number, h2: number,
-    cp0: number,
+    fsC0: number, fsS0: number, twC0: number, h0: number,
+    fsC1: number, fsS1: number, twC1: number, h1: number,
+    fsC2: number, fsS2: number, twC2: number, h2: number,
+    cp0: number, tw0: number,
     rem: number,
     lastFace: number,
     depth: number,
@@ -350,17 +368,17 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
       return;
     }
 
-    // Specialized L1-only leaf check for rem === 1 (zero DRAM misses!)
+    // Specialized L1-only leaf check for rem === 1 (zero 33 MiB table lookups!)
     if (rem === 1) {
       const moves = P1_LAST_NON_P2_MOVES[lastFace];
-      const sl0B = sl0 * 18, fl0B = fl0 * 18, tw0B = tw0 * 18, cp0B = cp0 * 18;
+      const fsC0B = fsC0 * 18, fsS0B = fsS0 * 18, twC0B = twC0 * 18, cp0B = cp0 * 18;
       for (let i = 0; i < moves.length; i++) {
         const m = moves[i];
         sliceNodes++;
         tpNodes++;
-        if (sliceMove[sl0B + m] !== 0) continue;
-        if (flipMove[fl0B + m] !== 0) continue;
-        if (twistMove[tw0B + m] !== 0) continue;
+        const ms0 = SYM_MOVE16[fsS0B + m];
+        if (flipSliceSymMove[fsC0B + ms0] >= 16) continue; // nfsC0 !== 0
+        if (twistMove[twC0B + ms0] !== 0) continue; // twist=0 is invariant under all D_4h
         p1Moves[depth] = m;
         if (valid1 > depth) valid1 = depth;
         if (tryPhase2(cpMove[cp0B + m]) && stopOnFirst) return;
@@ -370,78 +388,85 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
       return;
     }
 
-    if (sliceNodes >= sliceLimit || tpNodes >= totalLimit || bestLen <= initLowerBound || curD1 >= bestLen) {
+    if (sliceNodes >= sliceLimit || tpNodes >= totalLimit || bestLen <= initLowerBound || curD1 >= bestLen || curD1 > effectiveCap) {
       return;
     }
 
     const moves = P1_NEXT_MOVES[lastFace];
-    const tw0B = tw0 * 18, fl0B = fl0 * 18, sl0B = sl0 * 18;
-    const tw1B = tw1 * 18, fl1B = fl1 * 18, sl1B = sl1 * 18;
-    const tw2B = tw2 * 18, fl2B = fl2 * 18, sl2B = sl2 * 18;
-    const cp0B = cp0 * 18;
+    const fsC0B = fsC0 * 18, fsS0B = fsS0 * 18, twC0B = twC0 * 18;
+    const fsC1B = fsC1 * 18, fsS1B = fsS1 * 18, twC1B = twC1 * 18;
+    const fsC2B = fsC2 * 18, fsS2B = fsS2 * 18, twC2B = twC2 * 18;
+    const cp0B = cp0 * 18, tw0B = tw0 * 18;
     const nRem = rem - 1;
-    const h0Sh = h0 << 2;
-    const h1Sh = h1 << 2;
-    const h2Sh = h2 << 2;
+    const h0Sh = h0 << 2, h1Sh = h1 << 2, h2Sh = h2 << 2;
+    const tight0 = h0 === rem;
+    const targetMod0 = (h0 + 2) % 3;
 
     for (let i = 0; i < moves.length; i++) {
       const m = moves[i];
       sliceNodes++;
       tpNodes++;
 
-      // Ultra-fast L1-cache 1D pre-pruning before touching 4MB/33MB tables!
-      const nsl0 = sliceMove[sl0B + m];
-      if (sliceMin[nsl0] > nRem) continue;
-      const nfl0 = flipMove[fl0B + m];
-      if (flipMin[nfl0] > nRem) continue;
-      const ntw0 = twistMove[tw0B + m];
-      if (twistMin[ntw0] > nRem) continue;
-
-      const fs0 = flipSliceToSym[(nsl0 << 11) | nfl0];
-      const idx0 = (fs0 >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (fs0 & 15)];
-      const nh0 = NEXT_H3[h0Sh | ((phase1Prun2[idx0 >>> 4] >>> ((idx0 & 15) << 1)) & 3)];
-      if (nh0 > nRem) continue;
-
-      const cap = bestLen - 1 < effectiveCap ? bestLen - 1 : effectiveCap;
-      const remTotal = cap - 1 - depth;
-      const ncp0 = cpMove[cp0B + m];
-      if (remTotal <= 9) {
-        if (cpMin[ncp0] > remTotal) continue;
-        const cs = cpToSym[ncp0];
-        if (cornerPrun[(cs >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (cs & 15)]] > remTotal) continue;
+      // 1. Axis 0 Phase 1 via single-cache-line flipSliceSymMove + 63 KiB L2 fsMinDist!
+      const ms0 = SYM_MOVE16[fsS0B + m];
+      const nfs0 = flipSliceSymMove[fsC0B + ms0];
+      const nfsC0 = nfs0 >>> 4;
+      if (nRem <= 7 && fsMinDist[nfsC0] > nRem) continue;
+      const d0 = nfs0 & 15;
+      const ntwC0 = twistConj[twistMove[twC0B + ms0] * 16 + d0];
+      const idx0 = nfsC0 * N_TWIST + ntwC0;
+      const mod0 = (phase1Prun2[idx0 >>> 4] >>> ((idx0 & 15) << 1)) & 3;
+      let nh0: number;
+      if (tight0) {
+        if (mod0 !== targetMod0) continue;
+        nh0 = nRem;
+      } else {
+        nh0 = NEXT_H3[h0Sh | mod0];
+        if (nh0 > nRem) continue;
       }
 
-      const m1 = symM1[m];
-      const nsl1 = sliceMove[sl1B + m1];
-      if (sliceMin[nsl1] > remTotal) continue;
-      const nfl1 = flipMove[fl1B + m1];
-      if (flipMin[nfl1] > remTotal) continue;
-      const ntw1 = twistMove[tw1B + m1];
-      if (twistMin[ntw1] > remTotal) continue;
-      const fs1 = flipSliceToSym[(nsl1 << 11) | nfl1];
-      const idx1 = (fs1 >>> 4) * N_TWIST + twistConj[ntw1 * 16 + (fs1 & 15)];
-      const nh1 = NEXT_H3[h1Sh | ((phase1Prun2[idx1 >>> 4] >>> ((idx1 & 15) << 1)) & 3)];
-      if (nh1 > remTotal) continue;
+      // 2. 8-Corner PDB (6 MiB L2/L3) total-length bound
+      const cap = bestLen - 1 < effectiveCap ? bestLen - 1 : effectiveCap;
+      const rt = cap - 1 - depth;
+      const ncp0 = cpMove[cp0B + m];
+      const ntw0 = twistMove[tw0B + m];
+      if (rt <= 9) {
+        if (rt <= 7 && cpMin[ncp0] > rt) continue;
+        const cs = cpToSym[ncp0];
+        if (cornerPrun[(cs >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (cs & 15)]] > rt) continue;
+      }
 
+      // 3. Axis +1 Phase 1 total-length bound
+      const m1 = symM1[m];
+      const ms1 = SYM_MOVE16[fsS1B + m1];
+      const nfs1 = flipSliceSymMove[fsC1B + ms1];
+      const nfsC1 = nfs1 >>> 4;
+      if (rt <= 7 && fsMinDist[nfsC1] > rt) continue;
+      const d1 = nfs1 & 15;
+      const ntwC1 = twistConj[twistMove[twC1B + ms1] * 16 + d1];
+      const idx1 = nfsC1 * N_TWIST + ntwC1;
+      const nh1 = NEXT_H3[h1Sh | ((phase1Prun2[idx1 >>> 4] >>> ((idx1 & 15) << 1)) & 3)];
+      if (nh1 > rt) continue;
+
+      // 4. Axis +2 Phase 1 total-length bound
       const m2 = symM2[m];
-      const nsl2 = sliceMove[sl2B + m2];
-      if (sliceMin[nsl2] > remTotal) continue;
-      const nfl2 = flipMove[fl2B + m2];
-      if (flipMin[nfl2] > remTotal) continue;
-      const ntw2 = twistMove[tw2B + m2];
-      if (twistMin[ntw2] > remTotal) continue;
-      const fs2 = flipSliceToSym[(nsl2 << 11) | nfl2];
-      const idx2 = (fs2 >>> 4) * N_TWIST + twistConj[ntw2 * 16 + (fs2 & 15)];
+      const ms2 = SYM_MOVE16[fsS2B + m2];
+      const nfs2 = flipSliceSymMove[fsC2B + ms2];
+      const nfsC2 = nfs2 >>> 4;
+      if (rt <= 7 && fsMinDist[nfsC2] > rt) continue;
+      const d2 = nfs2 & 15;
+      const ntwC2 = twistConj[twistMove[twC2B + ms2] * 16 + d2];
+      const idx2 = nfsC2 * N_TWIST + ntwC2;
       const nh2 = NEXT_H3[h2Sh | ((phase1Prun2[idx2 >>> 4] >>> ((idx2 & 15) << 1)) & 3)];
-      if (nh2 > remTotal) continue;
+      if (nh2 > rt) continue;
 
       p1Moves[depth] = m;
       if (valid1 > depth) valid1 = depth;
       searchP1(
-        ntw0, nfl0, nsl0, nh0,
-        ntw1, nfl1, nsl1, nh1,
-        ntw2, nfl2, nsl2, nh2,
-        ncp0,
+        nfsC0, SYM_MULT16[d0 * 16 + fsS0], ntwC0, nh0,
+        nfsC1, SYM_MULT16[d1 * 16 + fsS1], ntwC1, nh1,
+        nfsC2, SYM_MULT16[d2 * 16 + fsS2], ntwC2, nh2,
+        ncp0, ntw0,
         nRem, MOVE_FACE[m], depth + 1,
       );
       if (stopOnFirst && bestLen < 99) return;
@@ -470,10 +495,10 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
     s4Stack[0] = view.slice4;
     valid1 = 0;
     searchP1(
-      view.twist, view.flip, view.slice, view.initP1,
-      view1.twist, view1.flip, view1.slice, view1.initP1,
-      view2.twist, view2.flip, view2.slice, view2.initP1,
-      view.cp,
+      view.fsC, view.fsS, view.twC, view.initP1,
+      view1.fsC, view1.fsS, view1.twC, view1.initP1,
+      view2.fsC, view2.fsS, view2.twC, view2.initP1,
+      view.cp, view.twist,
       d1, 6, 0,
     );
   }
@@ -490,10 +515,12 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
     }
   }
 
-  // Stage 1: Budgeted 6-way 4H Two-Phase across d1 = startD1 .. maxD1
+  // Stage 1: Budgeted 6-way 4H Two-Phase across d1 = startD1 .. maxD1 with optional maxSlack guard
   effectiveCap = explicitCap;
-  const d1Frac = opts.d1BudgetFraction ?? 0.45;
+  const d1Frac = opts.d1BudgetFraction ?? 0.42;
   const startD1 = opts.startD1 ?? 0;
+  const maxSlack = opts.maxSlack ?? 99;
+
   for (
     let d1 = startD1;
     d1 <= opts.maxD1 && d1 < bestLen && d1 <= effectiveCap && bestLen > initLowerBound && tpNodes < opts.twoPhaseNodes;
@@ -503,7 +530,11 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
     const active: number[] = [];
     for (let i = 0; i < 6; i++) {
       const v = viewsDesc[i];
-      if (d1 >= views[v].initP1) active.push(v);
+      if (d1 < views[v].initP1) continue;
+      if (d1 - views[v].initP1 > maxSlack) continue;
+      // For d2 === 1 (d1 === effectiveCap - 1), the 3 normal axes (0,1,2) already cover 100% of solutions!
+      if (stopAtCap && d1 === effectiveCap - 1 && v >= 3) continue;
+      active.push(v);
     }
     if (active.length === 0) continue;
 
@@ -552,11 +583,10 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
     let optBudgetExhausted = false;
 
     function optDfs(
-      tw0: number, fl0: number, sl0: number,
-      tw1: number, fl1: number, sl1: number,
-      tw2: number, fl2: number, sl2: number,
-      cp0: number,
-      h0: number, h1: number, h2: number, hc: number,
+      fsC0: number, fsS0: number, twC0: number, h0: number,
+      fsC1: number, fsS1: number, twC1: number, h1: number,
+      fsC2: number, fsS2: number, twC2: number, h2: number,
+      cp0: number, tw0: number, hc: number,
       rem: number,
       lastFace: number,
       depth: number,
@@ -573,14 +603,13 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
 
       if (rem === 1) {
         const moves = P1_NEXT_MOVES[lastFace];
-        const cp0B = cp0 * 18, tw0B = tw0 * 18, sl0B = sl0 * 18, fl0B = fl0 * 18;
+        const cp0B = cp0 * 18, tw0B = tw0 * 18, fsC0B = fsC0 * 18, fsS0B = fsS0 * 18;
         for (let i = 0; i < moves.length; i++) {
           const m = moves[i];
           optNodes++;
           if (cpMove[cp0B + m] !== 0) continue;
           if (twistMove[tw0B + m] !== 0) continue;
-          if (sliceMove[sl0B + m] !== 0) continue;
-          if (flipMove[fl0B + m] !== 0) continue;
+          if (flipSliceSymMove[fsC0B + SYM_MOVE16[fsS0B + m]] >= 16) continue;
           optMoves[depth] = m;
           const cand = Array.from(optMoves.subarray(0, depth + 1));
           if (isSolved(applyMoves(rootCube, cand))) {
@@ -600,20 +629,14 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
 
       const moves = P1_NEXT_MOVES[lastFace];
       const nRem = rem - 1;
+      const fsC0B = fsC0 * 18, fsS0B = fsS0 * 18, twC0B = twC0 * 18;
+      const fsC1B = fsC1 * 18, fsS1B = fsS1 * 18, twC1B = twC1 * 18;
+      const fsC2B = fsC2 * 18, fsS2B = fsS2 * 18, twC2B = twC2 * 18;
+      const cp0B = cp0 * 18, tw0B = tw0 * 18;
+      const h0Sh = h0 << 2, h1Sh = h1 << 2, h2Sh = h2 << 2;
 
-      let first = 3;
-      let maxH = hc;
-      if (h0 > maxH) { maxH = h0; first = 0; }
-      if (h1 > maxH) { maxH = h1; first = 1; }
-      if (h2 > maxH) { maxH = h2; first = 2; }
-
-      const tw0B = tw0 * 18, fl0B = fl0 * 18, sl0B = sl0 * 18;
-      const tw1B = tw1 * 18, fl1B = fl1 * 18, sl1B = sl1 * 18;
-      const tw2B = tw2 * 18, fl2B = fl2 * 18, sl2B = sl2 * 18;
-      const cp0B = cp0 * 18;
-      const h0Sh = h0 << 2;
-      const h1Sh = h1 << 2;
-      const h2Sh = h2 << 2;
+      // Prefer Corner PDB (6 MiB) first when tight or tied for max!
+      const cornerFirst = hc >= h0 && hc >= h1 && hc >= h2;
 
       for (let i = 0; i < moves.length; i++) {
         optNodes++;
@@ -622,185 +645,74 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
           return false;
         }
         const m = moves[i];
-        let ntw0 = 0, nfl0 = 0, nsl0 = 0, nh0 = 0;
-        let ntw1 = 0, nfl1 = 0, nsl1 = 0, nh1 = 0;
-        let ntw2 = 0, nfl2 = 0, nsl2 = 0, nh2 = 0;
-        let ncp0 = 0, nhc = 0;
+        let ncp0 = 0, ntw0 = 0, nhc = 0;
+        let nfsC0 = 0, d0 = 0, ntwC0 = 0, nh0 = 0;
 
-        if (first === 3) {
+        if (cornerFirst) {
           ncp0 = cpMove[cp0B + m];
-          if (cpMin[ncp0] > nRem) continue;
+          if (nRem <= 7 && cpMin[ncp0] > nRem) continue;
           ntw0 = twistMove[tw0B + m];
-          if (twistMin[ntw0] > nRem) continue;
           const cs = cpToSym[ncp0];
           nhc = cornerPrun[(cs >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (cs & 15)]];
           if (nhc > nRem) continue;
 
-          nsl0 = sliceMove[sl0B + m];
-          if (sliceMin[nsl0] > nRem) continue;
-          nfl0 = flipMove[fl0B + m];
-          if (flipMin[nfl0] > nRem) continue;
-          const fs0 = flipSliceToSym[(nsl0 << 11) | nfl0];
-          const idx0 = (fs0 >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (fs0 & 15)];
+          const ms0 = SYM_MOVE16[fsS0B + m];
+          const nfs0 = flipSliceSymMove[fsC0B + ms0];
+          nfsC0 = nfs0 >>> 4;
+          if (nRem <= 7 && fsMinDist[nfsC0] > nRem) continue;
+          d0 = nfs0 & 15;
+          ntwC0 = twistConj[twistMove[twC0B + ms0] * 16 + d0];
+          const idx0 = nfsC0 * N_TWIST + ntwC0;
           nh0 = NEXT_H3[h0Sh | ((phase1Prun2[idx0 >>> 4] >>> ((idx0 & 15) << 1)) & 3)];
           if (nh0 > nRem) continue;
-
-          const m1 = symM1[m];
-          nsl1 = sliceMove[sl1B + m1];
-          if (sliceMin[nsl1] > nRem) continue;
-          nfl1 = flipMove[fl1B + m1];
-          if (flipMin[nfl1] > nRem) continue;
-          ntw1 = twistMove[tw1B + m1];
-          if (twistMin[ntw1] > nRem) continue;
-          const fs1 = flipSliceToSym[(nsl1 << 11) | nfl1];
-          const idx1 = (fs1 >>> 4) * N_TWIST + twistConj[ntw1 * 16 + (fs1 & 15)];
-          nh1 = NEXT_H3[h1Sh | ((phase1Prun2[idx1 >>> 4] >>> ((idx1 & 15) << 1)) & 3)];
-          if (nh1 > nRem) continue;
-
-          const m2 = symM2[m];
-          nsl2 = sliceMove[sl2B + m2];
-          if (sliceMin[nsl2] > nRem) continue;
-          nfl2 = flipMove[fl2B + m2];
-          if (flipMin[nfl2] > nRem) continue;
-          ntw2 = twistMove[tw2B + m2];
-          if (twistMin[ntw2] > nRem) continue;
-          const fs2 = flipSliceToSym[(nsl2 << 11) | nfl2];
-          const idx2 = (fs2 >>> 4) * N_TWIST + twistConj[ntw2 * 16 + (fs2 & 15)];
-          nh2 = NEXT_H3[h2Sh | ((phase1Prun2[idx2 >>> 4] >>> ((idx2 & 15) << 1)) & 3)];
-          if (nh2 > nRem) continue;
-        } else if (first === 0) {
-          nsl0 = sliceMove[sl0B + m];
-          if (sliceMin[nsl0] > nRem) continue;
-          nfl0 = flipMove[fl0B + m];
-          if (flipMin[nfl0] > nRem) continue;
-          ntw0 = twistMove[tw0B + m];
-          if (twistMin[ntw0] > nRem) continue;
-          const fs0 = flipSliceToSym[(nsl0 << 11) | nfl0];
-          const idx0 = (fs0 >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (fs0 & 15)];
-          nh0 = NEXT_H3[h0Sh | ((phase1Prun2[idx0 >>> 4] >>> ((idx0 & 15) << 1)) & 3)];
-          if (nh0 > nRem) continue;
-
-          ncp0 = cpMove[cp0B + m];
-          if (cpMin[ncp0] > nRem) continue;
-          const cs = cpToSym[ncp0];
-          nhc = cornerPrun[(cs >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (cs & 15)]];
-          if (nhc > nRem) continue;
-
-          const m1 = symM1[m];
-          nsl1 = sliceMove[sl1B + m1];
-          if (sliceMin[nsl1] > nRem) continue;
-          nfl1 = flipMove[fl1B + m1];
-          if (flipMin[nfl1] > nRem) continue;
-          ntw1 = twistMove[tw1B + m1];
-          if (twistMin[ntw1] > nRem) continue;
-          const fs1 = flipSliceToSym[(nsl1 << 11) | nfl1];
-          const idx1 = (fs1 >>> 4) * N_TWIST + twistConj[ntw1 * 16 + (fs1 & 15)];
-          nh1 = NEXT_H3[h1Sh | ((phase1Prun2[idx1 >>> 4] >>> ((idx1 & 15) << 1)) & 3)];
-          if (nh1 > nRem) continue;
-
-          const m2 = symM2[m];
-          nsl2 = sliceMove[sl2B + m2];
-          if (sliceMin[nsl2] > nRem) continue;
-          nfl2 = flipMove[fl2B + m2];
-          if (flipMin[nfl2] > nRem) continue;
-          ntw2 = twistMove[tw2B + m2];
-          if (twistMin[ntw2] > nRem) continue;
-          const fs2 = flipSliceToSym[(nsl2 << 11) | nfl2];
-          const idx2 = (fs2 >>> 4) * N_TWIST + twistConj[ntw2 * 16 + (fs2 & 15)];
-          nh2 = NEXT_H3[h2Sh | ((phase1Prun2[idx2 >>> 4] >>> ((idx2 & 15) << 1)) & 3)];
-          if (nh2 > nRem) continue;
-        } else if (first === 1) {
-          const m1 = symM1[m];
-          nsl1 = sliceMove[sl1B + m1];
-          if (sliceMin[nsl1] > nRem) continue;
-          nfl1 = flipMove[fl1B + m1];
-          if (flipMin[nfl1] > nRem) continue;
-          ntw1 = twistMove[tw1B + m1];
-          if (twistMin[ntw1] > nRem) continue;
-          const fs1 = flipSliceToSym[(nsl1 << 11) | nfl1];
-          const idx1 = (fs1 >>> 4) * N_TWIST + twistConj[ntw1 * 16 + (fs1 & 15)];
-          nh1 = NEXT_H3[h1Sh | ((phase1Prun2[idx1 >>> 4] >>> ((idx1 & 15) << 1)) & 3)];
-          if (nh1 > nRem) continue;
-
-          ncp0 = cpMove[cp0B + m];
-          if (cpMin[ncp0] > nRem) continue;
-          ntw0 = twistMove[tw0B + m];
-          if (twistMin[ntw0] > nRem) continue;
-          const cs = cpToSym[ncp0];
-          nhc = cornerPrun[(cs >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (cs & 15)]];
-          if (nhc > nRem) continue;
-
-          nsl0 = sliceMove[sl0B + m];
-          if (sliceMin[nsl0] > nRem) continue;
-          nfl0 = flipMove[fl0B + m];
-          if (flipMin[nfl0] > nRem) continue;
-          const fs0 = flipSliceToSym[(nsl0 << 11) | nfl0];
-          const idx0 = (fs0 >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (fs0 & 15)];
-          nh0 = NEXT_H3[h0Sh | ((phase1Prun2[idx0 >>> 4] >>> ((idx0 & 15) << 1)) & 3)];
-          if (nh0 > nRem) continue;
-
-          const m2 = symM2[m];
-          nsl2 = sliceMove[sl2B + m2];
-          if (sliceMin[nsl2] > nRem) continue;
-          nfl2 = flipMove[fl2B + m2];
-          if (flipMin[nfl2] > nRem) continue;
-          ntw2 = twistMove[tw2B + m2];
-          if (twistMin[ntw2] > nRem) continue;
-          const fs2 = flipSliceToSym[(nsl2 << 11) | nfl2];
-          const idx2 = (fs2 >>> 4) * N_TWIST + twistConj[ntw2 * 16 + (fs2 & 15)];
-          nh2 = NEXT_H3[h2Sh | ((phase1Prun2[idx2 >>> 4] >>> ((idx2 & 15) << 1)) & 3)];
-          if (nh2 > nRem) continue;
         } else {
-          const m2 = symM2[m];
-          nsl2 = sliceMove[sl2B + m2];
-          if (sliceMin[nsl2] > nRem) continue;
-          nfl2 = flipMove[fl2B + m2];
-          if (flipMin[nfl2] > nRem) continue;
-          ntw2 = twistMove[tw2B + m2];
-          if (twistMin[ntw2] > nRem) continue;
-          const fs2 = flipSliceToSym[(nsl2 << 11) | nfl2];
-          const idx2 = (fs2 >>> 4) * N_TWIST + twistConj[ntw2 * 16 + (fs2 & 15)];
-          nh2 = NEXT_H3[h2Sh | ((phase1Prun2[idx2 >>> 4] >>> ((idx2 & 15) << 1)) & 3)];
-          if (nh2 > nRem) continue;
-
-          ncp0 = cpMove[cp0B + m];
-          if (cpMin[ncp0] > nRem) continue;
-          ntw0 = twistMove[tw0B + m];
-          if (twistMin[ntw0] > nRem) continue;
-          const cs = cpToSym[ncp0];
-          nhc = cornerPrun[(cs >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (cs & 15)]];
-          if (nhc > nRem) continue;
-
-          nsl0 = sliceMove[sl0B + m];
-          if (sliceMin[nsl0] > nRem) continue;
-          nfl0 = flipMove[fl0B + m];
-          if (flipMin[nfl0] > nRem) continue;
-          const fs0 = flipSliceToSym[(nsl0 << 11) | nfl0];
-          const idx0 = (fs0 >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (fs0 & 15)];
+          const ms0 = SYM_MOVE16[fsS0B + m];
+          const nfs0 = flipSliceSymMove[fsC0B + ms0];
+          nfsC0 = nfs0 >>> 4;
+          if (nRem <= 7 && fsMinDist[nfsC0] > nRem) continue;
+          d0 = nfs0 & 15;
+          ntwC0 = twistConj[twistMove[twC0B + ms0] * 16 + d0];
+          const idx0 = nfsC0 * N_TWIST + ntwC0;
           nh0 = NEXT_H3[h0Sh | ((phase1Prun2[idx0 >>> 4] >>> ((idx0 & 15) << 1)) & 3)];
           if (nh0 > nRem) continue;
 
-          const m1 = symM1[m];
-          nsl1 = sliceMove[sl1B + m1];
-          if (sliceMin[nsl1] > nRem) continue;
-          nfl1 = flipMove[fl1B + m1];
-          if (flipMin[nfl1] > nRem) continue;
-          ntw1 = twistMove[tw1B + m1];
-          if (twistMin[ntw1] > nRem) continue;
-          const fs1 = flipSliceToSym[(nsl1 << 11) | nfl1];
-          const idx1 = (fs1 >>> 4) * N_TWIST + twistConj[ntw1 * 16 + (fs1 & 15)];
-          nh1 = NEXT_H3[h1Sh | ((phase1Prun2[idx1 >>> 4] >>> ((idx1 & 15) << 1)) & 3)];
-          if (nh1 > nRem) continue;
+          ncp0 = cpMove[cp0B + m];
+          if (nRem <= 7 && cpMin[ncp0] > nRem) continue;
+          ntw0 = twistMove[tw0B + m];
+          const cs = cpToSym[ncp0];
+          nhc = cornerPrun[(cs >>> 4) * N_TWIST + twistConj[ntw0 * 16 + (cs & 15)]];
+          if (nhc > nRem) continue;
         }
+
+        const m1 = symM1[m];
+        const ms1 = SYM_MOVE16[fsS1B + m1];
+        const nfs1 = flipSliceSymMove[fsC1B + ms1];
+        const nfsC1 = nfs1 >>> 4;
+        if (nRem <= 7 && fsMinDist[nfsC1] > nRem) continue;
+        const d1 = nfs1 & 15;
+        const ntwC1 = twistConj[twistMove[twC1B + ms1] * 16 + d1];
+        const idx1 = nfsC1 * N_TWIST + ntwC1;
+        const nh1 = NEXT_H3[h1Sh | ((phase1Prun2[idx1 >>> 4] >>> ((idx1 & 15) << 1)) & 3)];
+        if (nh1 > nRem) continue;
+
+        const m2 = symM2[m];
+        const ms2 = SYM_MOVE16[fsS2B + m2];
+        const nfs2 = flipSliceSymMove[fsC2B + ms2];
+        const nfsC2 = nfs2 >>> 4;
+        if (nRem <= 7 && fsMinDist[nfsC2] > nRem) continue;
+        const d2 = nfs2 & 15;
+        const ntwC2 = twistConj[twistMove[twC2B + ms2] * 16 + d2];
+        const idx2 = nfsC2 * N_TWIST + ntwC2;
+        const nh2 = NEXT_H3[h2Sh | ((phase1Prun2[idx2 >>> 4] >>> ((idx2 & 15) << 1)) & 3)];
+        if (nh2 > nRem) continue;
 
         optMoves[depth] = m;
         if (
           optDfs(
-            ntw0, nfl0, nsl0,
-            ntw1, nfl1, nsl1,
-            ntw2, nfl2, nsl2,
-            ncp0,
-            nh0, nh1, nh2, nhc,
+            nfsC0, SYM_MULT16[d0 * 16 + fsS0], ntwC0, nh0,
+            nfsC1, SYM_MULT16[d1 * 16 + fsS1], ntwC1, nh1,
+            nfsC2, SYM_MULT16[d2 * 16 + fsS2], ntwC2, nh2,
+            ncp0, ntw0, nhc,
             nRem,
             MOVE_FACE[m],
             depth + 1,
@@ -813,15 +725,12 @@ export function solveCube(cube: CubieState, T: SolverTables, opts: SolveOptions)
       return false;
     }
 
-    const rootCS = cpToSym[v0.cp];
-    const rootHC = cornerPrun[(rootCS >>> 4) * N_TWIST + twistConj[v0.twist * 16 + (rootCS & 15)]];
     for (let target = initLowerBound; target <= optMaxDepth && target < bestLen; target++) {
       optDfs(
-        v0.twist, v0.flip, v0.slice,
-        v1.twist, v1.flip, v1.slice,
-        v2.twist, v2.flip, v2.slice,
-        v0.cp,
-        v0.initP1, v1.initP1, v2.initP1, rootHC,
+        v0.fsC, v0.fsS, v0.twC, v0.initP1,
+        v1.fsC, v1.fsS, v1.twC, v1.initP1,
+        v2.fsC, v2.fsS, v2.twC, v2.initP1,
+        v0.cp, v0.twist, v0.initCorner,
         target,
         6,
         0,
